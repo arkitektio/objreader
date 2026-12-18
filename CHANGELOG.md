@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.1.6 (2026-12-18)
+
+### Bug Fixes
+
+- A channel's light path is the state of a content-stored instrument, on arkitekt 19.9, rekuest 19.7
+  and mikro 16.2
+  ([`ddddc3e`](https://github.com/arkitektio/objreader/commit/ddddc3e6a919d221e02254b2c81eb544d00cd03e))
+
+
 ## v0.1.5 (2026-11-25)
 
 ### Bug Fixes
