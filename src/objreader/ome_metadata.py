@@ -7,8 +7,8 @@ and the OME-TIFF/CZI/LIF path is one by definition.
 Everything here walks the `ome_types` object graph, so it lives beside its callers
 rather than in `mikro`: the client has no `ome-types` dependency and no business
 acquiring one. What *is* generic — the setting/device builders, the colour helpers, the
-light-port pair — moved into `mikro.metadata`, `mikro.render` and
-`mikro.lightpath` instead, and is imported back here.
+light-port pair — lives in `converter_metadata`, `mikro.inputs.render` and
+`mikro.inputs.lightpath`, and is imported back here.
 
 Two conventions worth stating once, because both are load-bearing:
 
@@ -26,15 +26,13 @@ from collections.abc import Sequence
 
 from mikro.api.schema import (
     BeamSplitterElementInput,
-    BeamStateInput,
     ChannelKind,
+    ChannelSpectrumInput,
     DetectorElementInput,
     FilterElementInput,
     FilterKind,
     LampElementInput,
     LaserElementInput,
-    LightEdgeInput,
-    LightpathGraphInput,
     ObjectiveElementInput,
     ObjectiveImmersion,
     OpticalElementInput,
@@ -47,7 +45,7 @@ from mikro.api.schema import (
 )
 from mikro.inputs.lightpath import in_out as _in_out
 from mikro.inputs.lightpath import port as _port
-from objreader.converter_metadata import device, devices, setting, text
+from objreader.converter_metadata import InstrumentPath, device, devices, merge_states, setting, text
 from mikro.inputs.render import rgba
 
 # OME's length vocabulary, in micrometers per unit. Deliberately partial: `pixel` and
@@ -311,8 +309,8 @@ def _band(transmittance_range: Any | None) -> SpectrumInput | None:
     return SpectrumInput(min=low, max=high)
 
 
-def _source_element(source: Any, index: int) -> OpticalElementInput:
-    """One emitter.
+def _source_element(source: Any, index: int) -> tuple[OpticalElementInput, dict[str, Any]]:
+    """One emitter, and the state slots it was run with.
 
     A laser without a wavelength cannot be a ``LaserElementInput``: ``nominal_wavelength``
     is the member's one required field. Rather than invent one, such a source is modelled
@@ -340,11 +338,6 @@ def _source_element(source: Any, index: int) -> OpticalElementInput:
             model=text(source.model),
             serial_number=text(source.serial_number),
             nominal_wavelength=wavelength,
-            power=qty(
-                getattr(source, "power", None),
-                getattr(source, "power_unit", None),
-                "mW",
-            ),
             channel=ChannelKind.FREE_SPACE,
             laser_medium=text(getattr(source, "laser_medium", None)),
             pulse_kind=PULSE_KIND_BY_OME.get(text(getattr(source, "pulse", None)) or ""),
@@ -355,7 +348,13 @@ def _source_element(source: Any, index: int) -> OpticalElementInput:
             ),
             has_pockels_cell=getattr(source, "pockel_cell", None),
             ports=ports,
-        )
+        ), {
+            "power": qty(
+                getattr(source, "power", None),
+                getattr(source, "power_unit", None),
+                "mW",
+            ),
+        }
 
     return LampElementInput(
         id=element_id,
@@ -366,7 +365,7 @@ def _source_element(source: Any, index: int) -> OpticalElementInput:
         channel=ChannelKind.FREE_SPACE,
         lamp_type=text(getattr(source, "type", None)) or type(source).__name__,
         ports=ports,
-    )
+    ), {}
 
 
 def channel_optikit(
@@ -493,17 +492,15 @@ def channel_optikit(
     return OptikitStateInput(devices=state_devices)
 
 
-def channel_lightpath(
+def channel_instrument(
     channel: Any,
     image: Any | None,
     instrument: Any | None,
-) -> LightpathGraphInput | None:
-    """The light path for one channel, as far as OME describes it.
+) -> OptikitStateInput | None:
+    """The instrument one channel went through, and how it was set, as far as OME says.
 
-    Elements and edges are built from one ``hops`` list rather than written out, because
-    nothing validates that an edge names a port its element actually declares — a typo
-    would only surface server-side. Generating both from the same list is the only local
-    guarantee there is.
+    Built through one `InstrumentPath`, so no edge names a port its element lacks and no
+    state an element the graph lacks.
     """
     if instrument is None or image is None:
         return None
@@ -527,19 +524,17 @@ def channel_lightpath(
         else None
     )
 
-    elements: list[OpticalElementInput] = []
-    hops: list[tuple[str, str, str, str, BeamStateInput | None, str]] = []
-
-    excitation_beam = BeamStateInput(
-        wavelength=nm(
-            channel.excitation_wavelength, channel.excitation_wavelength_unit
-        ),
-        mode_hint=text(channel.illumination_type),
-    )
-    emission_beam = BeamStateInput(
-        wavelength=nm(channel.emission_wavelength, channel.emission_wavelength_unit),
-        mode_hint=text(channel.acquisition_mode),
-    )
+    path = InstrumentPath("ome")
+    excitation_nm = nm(channel.excitation_wavelength, channel.excitation_wavelength_unit)
+    emission_nm = nm(channel.emission_wavelength, channel.emission_wavelength_unit)
+    excitation_beam = {
+        "wavelength": excitation_nm,
+        "mode_hint": text(channel.illumination_type),
+    }
+    emission_beam = {
+        "wavelength": emission_nm,
+        "mode_hint": text(channel.acquisition_mode),
+    }
 
     # The immersion the excitation and emission cross at the objective's front lens.
     immersion_medium = text(
@@ -549,13 +544,13 @@ def channel_lightpath(
 
     # --- the excitation arm -------------------------------------------------
     #
-    # One source needs no combiner at all — the overwhelmingly common case, and one
-    # fewer fictitious element — and several get a beam splitter run backwards, with one
-    # declared input port each.
+    # One source needs no combiner at all; several get a beam splitter run backwards,
+    # with one declared input port each.
     tail: tuple[str, str] | None = None
 
     for index, source in enumerate(sources):
-        elements.append(_source_element(source, index))
+        element, slots = _source_element(source, index)
+        path.add(element, **slots)
 
     if len(sources) == 1:
         tail = ("source-0", "out")
@@ -564,7 +559,7 @@ def channel_lightpath(
             _port(f"in-{i}", f"source {i}", PortRole.INPUT) for i in range(len(sources))
         ]
         combiner_ports.append(_port("out", "combined", PortRole.OUTPUT))
-        elements.append(
+        path.add(
             BeamSplitterElementInput(
                 id="combiner",
                 label="Source combiner",
@@ -572,36 +567,17 @@ def channel_lightpath(
             )
         )
         for i in range(len(sources)):
-            hops.append(
-                (f"source-{i}", "out", "combiner", f"in-{i}", excitation_beam, "AIR")
-            )
+            path.hop((f"source-{i}", "out"), ("combiner", f"in-{i}"), excitation_beam)
         tail = ("combiner", "out")
 
     for index, filter_obj in enumerate(excitation):
         element_id = f"ex-filter-{index}"
-        elements.append(
-            FilterElementInput(
-                id=element_id,
-                label=text(filter_obj.model)
-                or text(filter_obj.id)
-                or f"Excitation filter {index}",
-                manufacturer=text(filter_obj.manufacturer),
-                model=text(filter_obj.model),
-                serial_number=text(filter_obj.serial_number),
-                filter_kind=FILTER_KIND_BY_OME.get(text(filter_obj.type) or ""),
-                transmittance=getattr(
-                    filter_obj.transmittance_range, "transmittance", None
-                ),
-                description=text(getattr(filter_obj, "filter_wheel", None)),
-                ports=_in_out(_band(filter_obj.transmittance_range)),
-            )
-        )
-        if tail is not None:
-            hops.append((*tail, element_id, "in", excitation_beam, "AIR"))
+        path.add(_filter(filter_obj, element_id, f"Excitation filter {index}"))
+        path.hop(tail, (element_id, "in"), excitation_beam)
         tail = (element_id, "out")
 
     if dichroic is not None:
-        elements.append(
+        path.add(
             BeamSplitterElementInput(
                 id="dichroic",
                 label=text(dichroic.model) or text(dichroic.id) or "Dichroic",
@@ -623,13 +599,12 @@ def channel_lightpath(
                 ],
             )
         )
-        if tail is not None:
-            hops.append((*tail, "dichroic", "ex-in", excitation_beam, "AIR"))
+        path.hop(tail, ("dichroic", "ex-in"), excitation_beam)
         tail = ("dichroic", "ex-out")
 
     # --- the objective, the sample, and back --------------------------------
     if objective is not None:
-        elements.append(
+        path.add(
             ObjectiveElementInput(
                 id="objective",
                 label=text(objective.model) or text(objective.id) or "Objective",
@@ -652,112 +627,101 @@ def channel_lightpath(
                 ],
             )
         )
-        if tail is not None:
-            hops.append((*tail, "objective", "illum-in", excitation_beam, "AIR"))
+        path.hop(tail, ("objective", "illum-in"), excitation_beam)
         tail = ("objective", "illum-out")
 
-    sample_description = " — ".join(
-        p
-        for p in (
-            text(image.description),
-            f"stained for {text(channel.fluor)}" if channel.fluor else None,
-            text(channel.name),
-        )
-        if p
-    )
-    elements.append(
+    path.add(
         SampleElementInput(
             id="sample",
-            label=text(image.name) or "Sample",
-            description=sample_description or None,
+            label="Sample",
             ports=[
                 _port("illum-in", "illuminated volume", PortRole.INPUT),
                 _port("em-out", "fluorescence", PortRole.OUTPUT, emission_band),
             ],
         )
     )
-    if tail is not None:
-        hops.append((*tail, "sample", "illum-in", excitation_beam, immersion))
+    path.hop(tail, ("sample", "illum-in"), excitation_beam, immersion)
     tail = ("sample", "em-out")
 
     if objective is not None:
-        hops.append((*tail, "objective", "det-in", emission_beam, immersion))
+        path.hop(tail, ("objective", "det-in"), emission_beam, immersion)
         tail = ("objective", "det-out")
 
     if dichroic is not None:
-        hops.append((*tail, "dichroic", "det-in", emission_beam, "AIR"))
+        path.hop(tail, ("dichroic", "det-in"), emission_beam)
         tail = ("dichroic", "det-out")
 
     if channel.pinhole_size is not None:
-        elements.append(
-            PinholeElementInput(
-                id="pinhole",
-                label="Confocal pinhole",
-                diameter=um(channel.pinhole_size, channel.pinhole_size_unit),
-                ports=_in_out(),
-            )
+        path.add(
+            PinholeElementInput(id="pinhole", label="Confocal pinhole", ports=_in_out()),
+            diameter=um(channel.pinhole_size, channel.pinhole_size_unit),
         )
-        hops.append((*tail, "pinhole", "in", emission_beam, "AIR"))
+        path.hop(tail, ("pinhole", "in"), emission_beam)
         tail = ("pinhole", "out")
 
     for index, filter_obj in enumerate(emission):
         element_id = f"em-filter-{index}"
-        elements.append(
-            FilterElementInput(
-                id=element_id,
-                label=text(filter_obj.model)
-                or text(filter_obj.id)
-                or f"Emission filter {index}",
-                manufacturer=text(filter_obj.manufacturer),
-                model=text(filter_obj.model),
-                serial_number=text(filter_obj.serial_number),
-                filter_kind=FILTER_KIND_BY_OME.get(text(filter_obj.type) or ""),
-                transmittance=getattr(
-                    filter_obj.transmittance_range, "transmittance", None
-                ),
-                description=text(getattr(filter_obj, "filter_wheel", None)),
-                ports=_in_out(_band(filter_obj.transmittance_range)),
-            )
-        )
-        hops.append((*tail, element_id, "in", emission_beam, "AIR"))
+        path.add(_filter(filter_obj, element_id, f"Emission filter {index}"))
+        path.hop(tail, (element_id, "in"), emission_beam)
         tail = (element_id, "out")
 
     if detector is not None:
-        # Built here, per channel, with this channel's gain — never looked up from a
-        # shared map and mutated, which would let one channel's gain overwrite another's
-        # on an object already handed to an earlier graph.
+        # This channel's gain goes into its state; the detector element is hardware only.
         detector_settings = channel.detector_settings
         gain = getattr(detector_settings, "gain", None)
         if gain is None:
             gain = detector.gain
-        elements.append(
+        path.add(
             DetectorElementInput(
                 id="detector",
                 label=text(detector.model) or text(detector.id) or "Detector",
                 manufacturer=text(detector.manufacturer),
                 model=text(detector.model),
                 serial_number=text(detector.serial_number),
-                gain=gain,
-                amplifier_gain_db=detector.amplification_gain,
                 ports=[_port("in", "sensor", PortRole.INPUT)],
-            )
+            ),
+            setting("amplification-gain-db", number=detector.amplification_gain),
+            gain=gain,
+            offset=getattr(detector_settings, "offset", None),
         )
-        hops.append((*tail, "detector", "in", emission_beam, "AIR"))
+        path.hop(tail, ("detector", "in"), emission_beam)
 
-    if len(elements) < 2 or not hops:
-        # A graph of one sample and no path says nothing the anchor's label does not.
-        return None
-
-    edges = [
-        LightEdgeInput(
-            id=f"{src}:{src_port}->{dst}:{dst_port}",
-            source_element_id=src,
-            source_port_id=src_port,
-            target_element_id=dst,
-            target_port_id=dst_port,
-            beam=beam,
-            medium=medium,
+    spectrum = (
+        ChannelSpectrumInput(
+            excitation=excitation_nm,
+            emission=emission_nm,
+            detection=emission_band,
         )
-        for src, src_port, dst, dst_port, beam, medium in hops
-    ]
-    return LightpathGraphInput(elements=elements, edges=edges)
+        if excitation_nm or emission_nm or emission_band
+        else None
+    )
+    # A graph of one sample and no path says nothing the anchor's label does not.
+    return path.state(channel=spectrum)
+
+
+def channel_microscope(
+    channel: Any,
+    index: int,
+    label: str,
+    image: Any | None,
+    instrument: Any | None,
+) -> OptikitStateInput | None:
+    """The channel anchor's whole microscope state: devices, instrument and settings."""
+    return merge_states(
+        channel_optikit(channel, index, label, instrument),
+        channel_instrument(channel, image, instrument),
+    )
+
+
+def _filter(filter_obj: Any, element_id: str, fallback: str) -> FilterElementInput:
+    return FilterElementInput(
+        id=element_id,
+        label=text(filter_obj.model) or text(filter_obj.id) or fallback,
+        manufacturer=text(filter_obj.manufacturer),
+        model=text(filter_obj.model),
+        serial_number=text(filter_obj.serial_number),
+        filter_kind=FILTER_KIND_BY_OME.get(text(filter_obj.type) or ""),
+        transmittance=getattr(filter_obj.transmittance_range, "transmittance", None),
+        description=text(getattr(filter_obj, "filter_wheel", None)),
+        ports=_in_out(_band(filter_obj.transmittance_range)),
+    )

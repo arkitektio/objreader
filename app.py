@@ -81,7 +81,7 @@ from mikro.inputs.render import (
 )
 from mikro.pyramid import axes_for
 
-from objreader.converter_metadata import device, devices, setting, text
+from objreader.converter_metadata import device, devices, merge_states, setting, text
 
 # The package's forked `obffile.py`, not the PyPI package: upstream returns a plain array,
 # this one streams a decompressed stack into a scratch Zarr and returns a dask array.
@@ -89,7 +89,7 @@ from objreader.obffile import ObfFile
 from objreader.ome_metadata import (
     COLOR_BY_EMISSION,
     FAR_RED,
-    channel_lightpath,
+    channel_instrument,
     channel_optikit,
     find_instrument,
     find_objective,
@@ -1280,14 +1280,12 @@ def channel_anchors(specs: Sequence[ChannelSpec]) -> list[CoordinateAnchorInput]
             value_histogram=spec.histogram,
             label=LabelInput(label=spec.label),
             microscope=(
-                channel_optikit(
+                merge_states(
+                    channel_optikit(
                     spec.ome_channel, spec.index, spec.label, spec.instrument
+                ),
+                    channel_instrument(spec.ome_channel, spec.ome_image, spec.instrument),
                 )
-                if spec.ome_channel is not None
-                else None
-            ),
-            light_graph=(
-                channel_lightpath(spec.ome_channel, spec.ome_image, spec.instrument)
                 if spec.ome_channel is not None
                 else None
             ),
